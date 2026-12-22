@@ -5,7 +5,13 @@ import (
 	"log"
 	"net/http"
 	"strings"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/propagation"
 )
+
+var authTracer = otel.Tracer("auth-service")
 
 // Estrutura para o corpo da requisição de criação de chave
 type CreateKeyRequest struct {
@@ -29,6 +35,8 @@ func (a *App) healthHandler(w http.ResponseWriter, r *http.Request) {
 
 // validateKeyHandler verifica se uma chave de API (enviada via Header) é válida
 func (a *App) validateKeyHandler(w http.ResponseWriter, r *http.Request) {
+	ctx, span := authTracer.Start(r.Context(), "api_key.validate")
+	defer span.End()
 	// Extrai a chave do header "Authorization: Bearer <key>"
 	authHeader := r.Header.Get("Authorization")
 	keyString := strings.TrimPrefix(authHeader, "Bearer ")
@@ -43,7 +51,7 @@ func (a *App) validateKeyHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Verifica se o hash existe no banco de dados
 	var id int
-	err := a.DB.QueryRow("SELECT id FROM api_keys WHERE key_hash = $1 AND is_active = true", keyHash).Scan(&id)
+	err := a.DB.QueryRowContext(ctx, "SELECT id FROM api_keys WHERE key_hash = $1 AND is_active = true", keyHash).Scan(&id)
 	if err != nil {
 		// Se não encontrar (sql.ErrNoRows), ou qualquer outro erro, a chave é inválida
 		log.Printf("Falha na validação da chave")
@@ -60,6 +68,8 @@ func (a *App) validateKeyHandler(w http.ResponseWriter, r *http.Request) {
 
 // createKeyHandler cria uma nova chave de API
 func (a *App) createKeyHandler(w http.ResponseWriter, r *http.Request) {
+	ctx, span := authTracer.Start(r.Context(), "api_key.create")
+	defer span.End()
 	if r.Method != http.MethodPost {
 		http.Error(w, "Método não permitido", http.StatusMethodNotAllowed)
 		return
@@ -86,7 +96,7 @@ func (a *App) createKeyHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Salva o hash no banco de dados
 	var newID int
-	err = a.DB.QueryRow(
+	err = a.DB.QueryRowContext(ctx,
 		"INSERT INTO api_keys (name, key_hash) VALUES ($1, $2) RETURNING id",
 		req.Name, newKeyHash,
 	).Scan(&newID)
@@ -107,6 +117,18 @@ func (a *App) createKeyHandler(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Erro ao escrever resposta de criação de chave: %s", safeLogValue(err.Error()))
 	}
 }
+
+func telemetryHTTPHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		ctx, span := authTracer.Start(ctx, r.Method+" "+r.URL.Path)
+		defer span.End()
+		authHTTPRequests.Add(ctx, 1)
+		span.SetAttributes(attribute.String("http.method", r.Method), attribute.String("http.route", r.URL.Path))
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 
 // --- Middleware ---
 

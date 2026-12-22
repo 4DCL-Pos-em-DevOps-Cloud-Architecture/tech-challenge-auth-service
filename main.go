@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"log"
 	"net/http"
@@ -21,6 +22,15 @@ type App struct {
 func main() {
 	// Carrega o .env para desenvolvimento local. Em produção, isso não fará nada.
 	_ = godotenv.Load()
+	telemetryShutdown, err := initTelemetry(context.Background(), "auth-service")
+	if err != nil {
+		log.Fatalf("falha ao inicializar OpenTelemetry: %v", err)
+	}
+	defer func() {
+		if err := telemetryShutdown(context.Background()); err != nil {
+			log.Printf("falha ao encerrar OpenTelemetry: %v", err)
+		}
+	}()
 
 	// --- Configuração ---
 	port := os.Getenv("PORT")
@@ -69,7 +79,7 @@ func main() {
 	log.Printf("Serviço de Autenticação (Go) rodando na porta %s", safeLogValue(port))
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           mux,
+		Handler:           telemetryHTTPHandler(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

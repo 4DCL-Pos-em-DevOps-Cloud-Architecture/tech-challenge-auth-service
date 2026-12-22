@@ -3,15 +3,22 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/exaring/otelpgx"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/joho/godotenv"
 )
+
+const serviceName = "auth-service"
 
 // App struct (para injeção de dependência)
 type App struct {
@@ -22,15 +29,10 @@ type App struct {
 func main() {
 	// Carrega o .env para desenvolvimento local. Em produção, isso não fará nada.
 	_ = godotenv.Load()
-	telemetryShutdown, err := initTelemetry(context.Background(), "auth-service")
+	telemetryShutdown, err := initTelemetry(context.Background(), serviceName)
 	if err != nil {
 		log.Fatalf("falha ao inicializar OpenTelemetry: %v", err)
 	}
-	defer func() {
-		if err := telemetryShutdown(context.Background()); err != nil {
-			log.Printf("falha ao encerrar OpenTelemetry: %v", err)
-		}
-	}()
 
 	// --- Configuração ---
 	port := os.Getenv("PORT")
@@ -79,23 +81,48 @@ func main() {
 	log.Printf("Serviço de Autenticação (Go) rodando na porta %s", safeLogValue(port))
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           telemetryHTTPHandler(mux),
+		Handler:           telemetryHTTPHandler(mux, serviceName),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	if err := server.ListenAndServe(); err != nil {
-		log.Fatal(safeLogValue(err.Error()))
+
+	// Encerramento gracioso: no SIGTERM (ex.: rollout restart) termina as
+	// requisições em andamento e envia os últimos spans/métricas antes de sair.
+	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	serverErr := make(chan error, 1)
+	go func() { serverErr <- server.ListenAndServe() }()
+
+	select {
+	case err := <-serverErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("Servidor HTTP encerrado com erro: %s", safeLogValue(err.Error()))
+		}
+	case <-stopCtx.Done():
+		log.Println("Sinal de encerramento recebido, finalizando...")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Erro ao encerrar o servidor HTTP: %s", safeLogValue(err.Error()))
+	}
+	if err := telemetryShutdown(shutdownCtx); err != nil {
+		log.Printf("Erro ao encerrar OpenTelemetry: %s", safeLogValue(err.Error()))
 	}
 }
 
-// connectDB inicializa e testa a conexão com o PostgreSQL
+// connectDB inicializa e testa a conexão com o PostgreSQL.
+// O tracer do otelpgx gera um span para cada query (filho do span da requisição).
 func connectDB(databaseURL string) (*sql.DB, error) {
-	db, err := sql.Open("pgx", databaseURL)
+	config, err := pgx.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
+	config.Tracer = otelpgx.NewTracer()
+	db := stdlib.OpenDB(*config)
 
 	if err = db.Ping(); err != nil {
 		return nil, err

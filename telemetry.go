@@ -2,61 +2,48 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net/url"
-	"os"
-	"strings"
+	"net/http"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
-	"go.opentelemetry.io/otel/sdk/trace"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
-var authHTTPRequests otelmetric.Int64Counter
-
+// initTelemetry configura traces e métricas via OTLP/HTTP.
+// Endpoint, compressão e intervalo de envio vêm das variáveis OTEL_* do
+// deployment (OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_METRIC_EXPORT_INTERVAL...).
 func initTelemetry(ctx context.Context, serviceName string) (func(context.Context) error, error) {
-	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-	if endpoint == "" {
-		endpoint = "http://localhost:4318"
-	}
-	parsed, err := url.Parse(endpoint)
-	if err != nil || parsed.Host == "" {
-		return nil, fmt.Errorf("OTEL_EXPORTER_OTLP_ENDPOINT inválido")
-	}
-
-	traceOptions := []otlptracehttp.Option{otlptracehttp.WithEndpoint(parsed.Host)}
-	metricOptions := []otlpmetrichttp.Option{otlpmetrichttp.WithEndpoint(parsed.Host)}
-	if strings.EqualFold(parsed.Scheme, "http") {
-		traceOptions = append(traceOptions, otlptracehttp.WithInsecure())
-		metricOptions = append(metricOptions, otlpmetrichttp.WithInsecure())
-	}
-	traceExporter, err := otlptracehttp.New(ctx, traceOptions...)
-	if err != nil {
-		return nil, fmt.Errorf("criar exporter de traces: %w", err)
-	}
-	metricExporter, err := otlpmetrichttp.New(ctx, metricOptions...)
-	if err != nil {
-		return nil, fmt.Errorf("criar exporter de métricas: %w", err)
-	}
-
 	res, err := resource.New(ctx,
-		resource.WithAttributes(
-			attribute.String("service.name", serviceName),
-			attribute.String("deployment.environment.name", envOr("ENVIRONMENT", "dev")),
-		),
+		// Valor padrão; OTEL_SERVICE_NAME e OTEL_RESOURCE_ATTRIBUTES
+		// (ex.: service.namespace) sobrescrevem via WithFromEnv.
+		resource.WithAttributes(attribute.String("service.name", serviceName)),
+		resource.WithFromEnv(),
+		resource.WithTelemetrySDK(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("criar recurso OpenTelemetry: %w", err)
 	}
-	tracerProvider := trace.NewTracerProvider(
-		trace.WithBatcher(traceExporter),
-		trace.WithResource(res),
+
+	traceExporter, err := otlptracehttp.New(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("criar exporter de traces: %w", err)
+	}
+	metricExporter, err := otlpmetrichttp.New(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("criar exporter de métricas: %w", err)
+	}
+
+	tracerProvider := sdktrace.NewTracerProvider(
+		sdktrace.WithBatcher(traceExporter),
+		sdktrace.WithResource(res),
 	)
 	meterProvider := sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(sdkmetric.NewPeriodicReader(metricExporter)),
@@ -64,21 +51,30 @@ func initTelemetry(ctx context.Context, serviceName string) (func(context.Contex
 	)
 	otel.SetTracerProvider(tracerProvider)
 	otel.SetMeterProvider(meterProvider)
-	authHTTPRequests, err = otel.Meter(serviceName).Int64Counter("http.server.requests")
-	if err != nil { return nil, fmt.Errorf("criar métrica HTTP: %w", err) }
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{}, propagation.Baggage{},
 	))
 
 	return func(shutdownCtx context.Context) error {
-		traceErr := tracerProvider.Shutdown(shutdownCtx)
-		metricErr := meterProvider.Shutdown(shutdownCtx)
-		if traceErr != nil { return traceErr }
-		return metricErr
+		return errors.Join(
+			tracerProvider.Shutdown(shutdownCtx),
+			meterProvider.Shutdown(shutdownCtx),
+		)
 	}, nil
 }
 
-func envOr(name, fallback string) string {
-	if value := os.Getenv(name); value != "" { return value }
-	return fallback
+// telemetryHTTPHandler instrumenta o servidor HTTP com o otelhttp: cria spans
+// do tipo Server (reconhecidos como transações pelo APM), registra o status
+// HTTP (5xx marca o span como erro) e emite a métrica padrão
+// http.server.request.duration, a mesma dos serviços Python.
+func telemetryHTTPHandler(next http.Handler, serviceName string) http.Handler {
+	return otelhttp.NewHandler(next, serviceName,
+		// Probes do Kubernetes não geram traces nem contam como requisição.
+		otelhttp.WithFilter(func(r *http.Request) bool {
+			return r.URL.Path != "/health"
+		}),
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
+			return r.Method + " " + r.URL.Path
+		}),
+	)
 }

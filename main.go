@@ -72,7 +72,12 @@ func main() {
 	mux.HandleFunc("/health", app.healthHandler)
 
 	// Endpoint público para validar uma chave
-	mux.HandleFunc("/validate", app.validateKeyHandler)
+	if os.Getenv("CHAOS_ENABLED") == "true" {
+		mux.Handle("/validate", chaosMiddleware(http.HandlerFunc(app.validateKeyHandler)))
+		mux.Handle("POST /chaos/on", app.masterKeyAuthMiddleware(http.HandlerFunc(chaosOnHandler)))
+	} else {
+		mux.HandleFunc("/validate", app.validateKeyHandler)
+	}
 
 	// Endpoints de "admin" para criar/gerenciar chaves
 	// Eles são protegidos pelo middleware de autenticação
